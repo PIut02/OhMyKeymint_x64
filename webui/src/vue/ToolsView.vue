@@ -10,13 +10,13 @@ import {
   MiuixSmallTitle,
   MiuixTopAppBar,
 } from 'miuix-vue'
-import { AddCircle, BankCards, Close, Edit, Lock, Replace, Reset, Update } from 'miuix-vue/icons'
+import { BankCards, Close, Edit, Lock, Replace, Reset, Update } from 'miuix-vue/icons'
+import type { Cli } from '../cli'
 import MiuixBottomSheet from './StableBottomSheet.vue'
 import { i18n } from '../i18n'
 import { isSecurityPatchDate } from '../security_patch'
 
 export type ToolEvent =
-  | 'openAppTargets'
   | 'installKeybox'
   | 'syncSecurityPatch'
   | 'restoreSecurityPatch'
@@ -29,7 +29,7 @@ export type ToolEvent =
 
 type BusyPatch = 'sync' | 'restore' | null
 type SheetId = 'rkp' | 'patch'
-type IconValue = typeof AddCircle | null
+type IconValue = typeof BankCards | null
 
 interface ToolAction {
   event: ToolEvent
@@ -48,6 +48,7 @@ interface ToolRow {
 }
 
 const props = defineProps<{
+  cli: Cli
   securityPatchBusy: BusyPatch
   maintenanceBusy: 'gms' | 'rkp' | null
   rkpIssuanceBusy: boolean
@@ -55,7 +56,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  openAppTargets: []
   installKeybox: []
   syncSecurityPatch: []
   restoreSecurityPatch: []
@@ -71,7 +71,6 @@ const emit = defineEmits<{
 
 function runTool(event: ToolEvent): void {
   switch (event) {
-    case 'openAppTargets': emit('openAppTargets'); break
     case 'installKeybox': emit('installKeybox'); break
     case 'syncSecurityPatch': emit('syncSecurityPatch'); break
     case 'restoreSecurityPatch': emit('restoreSecurityPatch'); break
@@ -148,16 +147,6 @@ const sheets: Record<SheetId, { title: string, actions: ToolAction[] }> = {
 }
 
 const groups = computed<{ title: string, rows: ToolRow[] }[]>(() => [
-  {
-    title: tr('tools_app_management', 'App management'),
-    rows: [{
-      key: 'targets',
-      event: 'openAppTargets',
-      icon: AddCircle,
-      title: tr('app_targets_title', 'Add package names'),
-      summary: tr('tools_app_targets_desc', 'Choose which installed apps are routed through Oh My Keymint.'),
-    }],
-  },
   {
     title: tr('tools_keybox_attestation', 'Keybox & attestation'),
     rows: [

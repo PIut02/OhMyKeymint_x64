@@ -601,6 +601,23 @@ fn handle_webui_diagnostics_command() -> Option<Result<String, String>> {
     }
 }
 
+fn handle_webui_soter_command() -> Option<Result<String, String>> {
+    let mut args = std::env::args();
+    let _program = args.next();
+    match args.next()?.as_str() {
+        "--webui-get-soter-stats" => {
+            if args.next().is_some() {
+                return Some(Err("--webui-get-soter-stats does not accept arguments".to_string()));
+            }
+            Some(
+                serde_json::to_string(&soter_ta::stats::load())
+                    .map_err(|error| format!("cannot encode SOTER statistics: {error}")),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn handle_webui_app_patch_command(
     mut args: impl Iterator<Item = String>,
 ) -> Option<Result<String, String>> {
@@ -625,6 +642,35 @@ fn handle_webui_app_patch_command(
             Some(
                 config::save_app_patch_levels_base64(&payload)
                     .map(|()| "app_patch_levels_saved".to_string())
+                    .map_err(|error| format!("{error:#}")),
+            )
+        }
+        "--webui-get-strongbox-feature-mask" => {
+            if args.next().is_some() {
+                return Some(Err(
+                    "--webui-get-strongbox-feature-mask does not accept arguments".to_string()
+                ));
+            }
+            Some(config::strongbox_feature_mask_state_json().map_err(|error| format!("{error:#}")))
+        }
+        "--webui-set-strongbox-feature-mask" => {
+            let enabled = match args.next().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => {
+                    return Some(Err(
+                        "--webui-set-strongbox-feature-mask expects 0 or 1".to_string()
+                    ));
+                }
+            };
+            if args.next().is_some() {
+                return Some(Err(
+                    "--webui-set-strongbox-feature-mask accepts exactly one value".to_string()
+                ));
+            }
+            Some(
+                config::set_strongbox_feature_mask(enabled)
+                    .map(|()| "strongbox_feature_mask_saved".to_string())
                     .map_err(|error| format!("{error:#}")),
             )
         }
@@ -925,6 +971,7 @@ fn main() {
         return;
     }
     if let Some(result) = handle_webui_diagnostics_command()
+        .or_else(handle_webui_soter_command)
         .or_else(|| handle_webui_app_patch_command(std::env::args().skip(1)))
         .or_else(|| handle_local_rkp_command(std::env::args().skip(1)))
         .or_else(|| handle_webui_maintenance_command(std::env::args().skip(1)))

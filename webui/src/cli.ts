@@ -1,5 +1,5 @@
 import { exec, spawn } from 'kernelsu-alt'
-import { normalizeScoopTargets, parseScoopTarget } from './package_name'
+import { isValidPackageName, normalizeScoopTargets, parseScoopTarget } from './package_name'
 import {
   ANDROID_SECURITY_BULLETIN_MIRROR_URL,
   ANDROID_SECURITY_BULLETIN_URL,
@@ -217,6 +217,57 @@ function parseRkpIssuedArtifact(value: unknown): RkpIssuedArtifact {
     id: value.id,
     created_at: value.created_at,
     chain_subjects: value.chain_subjects as string[],
+  }
+}
+
+export interface SoterCallStats {
+  hal: number
+  service: number
+  refused: number
+  updatedAt: number
+  /** Calls per caller uid, keyed by the canonical decimal uid. */
+  apps: Record<string, number>
+}
+
+const SOTER_CALL_KEYS = ['hal', 'service', 'refused', 'updated_at'] as const
+const MAX_SOTER_CALL_WITH_APPS = 512
+
+export function parseSoterCallStats(raw: string): SoterCallStats {
+  const value = parseCanonicalJson(raw, 'SOTER statistics')
+  if (!isRecord(value)) throw new Error('OMK returned invalid SOTER statistics')
+
+  // Published snapshots carry the per-caller table; snapshots written by an
+  // older module omit it and are still accepted.
+  const withApps = Object.keys(value).length === SOTER_CALL_KEYS.length + 1
+  const expected = withApps ? [...SOTER_CALL_KEYS, 'apps'] : [...SOTER_CALL_KEYS]
+  if (!hasOnlyKeys(value, expected)) throw new Error('OMK returned invalid SOTER statistics')
+
+  const counts = SOTER_CALL_KEYS.map(key => value[key])
+  if (counts.some(count => !Number.isSafeInteger(count) || (count as number) < 0)) {
+    throw new Error('OMK returned invalid SOTER statistics')
+  }
+
+  const apps: Record<string, number> = {}
+  if (withApps) {
+    const table = value.apps
+    if (!isRecord(table) || Object.keys(table).length > MAX_SOTER_CALL_WITH_APPS) {
+      throw new Error('OMK returned invalid SOTER statistics')
+    }
+    for (const [uid, calls] of Object.entries(table)) {
+      if (!/^(0|[1-9][0-9]{0,9})$/.test(uid)
+          || !Number.isSafeInteger(calls) || (calls as number) < 0) {
+        throw new Error('OMK returned invalid SOTER statistics')
+      }
+      apps[uid] = calls as number
+    }
+  }
+
+  return {
+    hal: value.hal as number,
+    service: value.service as number,
+    refused: value.refused as number,
+    updatedAt: value.updated_at as number,
+    apps,
   }
 }
 
@@ -579,6 +630,85 @@ export class Cli {
     const { keymint } = await this.#getHelperPaths()
     const output = await this.#run(keymint, ['--webui-get-app-patch-levels'], MAX_APP_PATCH_LEVELS_JSON_BYTES)
     return parseAppPatchProfiles(output)
+  }
+
+  async getStrongboxFeatureMask(): Promise<boolean> {
+    const { keymint } = await this.#getHelperPaths()
+    const output = await this.#run(keymint, ['--webui-get-strongbox-feature-mask'], 256)
+    const state = parseCanonicalJson(output, 'StrongBox feature mask')
+    if (!isRecord(state) || !hasOnlyKeys(state, ['enabled']) || typeof state.enabled !== 'boolean') {
+      throw new Error('OMK returned an invalid StrongBox feature-mask state')
+    }
+    return state.enabled
+  }
+
+  async setStrongboxFeatureMask(enabled: boolean): Promise<void> {
+    const { keymint } = await this.#getHelperPaths()
+    const output = await this.#run(
+      keymint,
+      ['--webui-set-strongbox-feature-mask', enabled ? '1' : '0'],
+      256,
+    )
+    if (output !== 'strongbox_feature_mask_saved') {
+      throw new Error('OMK returned an unexpected StrongBox feature-mask result')
+    }
+    if (await this.getStrongboxFeatureMask() !== enabled) {
+      throw new Error('StrongBox feature-mask state did not match the saved value')
+    }
+  }
+
+  async getSoterStats(): Promise<SoterCallStats> {
+    const { keymint } = await this.#getHelperPaths()
+    const output = await this.#run(keymint, ['--webui-get-soter-stats'], 512)
+    return parseSoterCallStats(output)
+  }
+
+  async startApplication(packageName: string, userId: number): Promise<void> {
+    if (!isValidPackageName(packageName) || !Number.isSafeInteger(userId) || userId < 0) {
+      throw new Error('Invalid application launch target')
+    }
+    // `am start -p <package>` does not resolve a launcher activity on every
+    // Android release, so resolve the component first and start it explicitly.
+    const resolved = await exec(
+      `/system/bin/cmd package resolve-activity --brief --user ${userId} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER ${shellQuote(packageName)}`,
+    )
+    const component = resolved.stdout
+      .split('\n')
+      .map(line => line.trim())
+      .filter(line => line.includes('/'))
+      .pop()
+    if (resolved.errno !== 0 || !component || /no activity found/i.test(`${resolved.stdout}${resolved.stderr}`)) {
+      throw new Error(`No launcher activity found for ${packageName}`)
+    }
+    const result = await exec(`/system/bin/am start --user ${userId} -n ${shellQuote(component)}`)
+    if (result.errno !== 0 || /error:|exception/i.test(`${result.stdout}\n${result.stderr}`)) {
+      throw new Error(result.stderr.trim() || result.stdout.trim() || 'Unable to launch application')
+    }
+  }
+
+  async forceStopApplication(packageName: string, userId: number): Promise<void> {
+    if (!isValidPackageName(packageName) || !Number.isSafeInteger(userId) || userId < 0) {
+      throw new Error('Invalid application stop target')
+    }
+    const result = await exec(`/system/bin/am force-stop --user ${userId} ${shellQuote(packageName)}`)
+    if (result.errno !== 0 || result.stderr.trim()) {
+      throw new Error(result.stderr.trim() || result.stdout.trim() || 'Unable to stop application')
+    }
+  }
+
+  /**
+   * Reboot the device so the StrongBox mask is applied from a fresh boot.
+   *
+   * The mask is installed by the Zygisk payload, which only reaches processes
+   * that start after it is loaded, and `SystemConfig` keeps the feature map it
+   * built when `system_server` started. Restarting only the Android userspace
+   * cannot guarantee either, so the WebUI reboots the whole device.
+   */
+  async reboot(): Promise<void> {
+    const { errno, stderr } = await exec('/system/bin/reboot')
+    if (errno !== 0) {
+      throw new Error(stderr.trim() || `reboot exited with ${errno}`)
+    }
   }
 
   async setAppPatchLevels(target: string, levels: AppPatchLevels): Promise<void> {
